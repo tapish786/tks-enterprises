@@ -1,0 +1,218 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserStatus {
+  INVITED
+  PENDING_VERIFICATION
+  ACTIVE
+  SUSPENDED
+  DISABLED
+}
+
+enum TeamStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+enum TeamMemberStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+  EXPIRED
+}
+
+enum ContactEnquiryStatus {
+  NEW
+  CONTACTED
+  CLOSED
+}
+
+enum EmailOutboxStatus {
+  PENDING
+  PROCESSING
+  SENT
+  FAILED
+}
+
+enum EmailOutboxKind {
+  CONTACT_NOTIFICATION
+  EMAIL_VERIFICATION
+}
+
+model User {
+  id              String           @id @default(uuid()) @db.Uuid
+  email           String           @unique @db.VarChar(320)
+  displayName     String           @db.VarChar(120)
+  passwordHash    String?          @db.VarChar(255)
+  roleId          String           @db.Uuid
+  status          UserStatus       @default(INVITED)
+  emailVerifiedAt DateTime?        @db.Timestamptz(6)
+  lastLoginAt     DateTime?        @db.Timestamptz(6)
+  createdAt       DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime         @updatedAt @db.Timestamptz(6)
+  role            Role             @relation(fields: [roleId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  teamMemberships    TeamMember[]
+  authSessions       AuthSession[]
+  receivedInvitations Invitation[]  @relation("InvitationInvitee")
+  sentInvitations     Invitation[]  @relation("InvitationInviter")
+  emailVerificationChallenge EmailVerificationChallenge?
+
+  @@index([roleId])
+  @@index([status])
+}
+
+model Role {
+  id          String           @id @default(uuid()) @db.Uuid
+  name        String           @unique @db.VarChar(80)
+  code        String           @unique @db.VarChar(40)
+  description String?          @db.VarChar(500)
+  isSystem    Boolean          @default(false)
+  createdAt   DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime         @updatedAt @db.Timestamptz(6)
+  users       User[]
+  permissions RolePermission[]
+}
+
+model Permission {
+  id          String           @id @default(uuid()) @db.Uuid
+  code        String           @unique @db.VarChar(100)
+  description String?          @db.VarChar(500)
+  roles       RolePermission[]
+}
+
+model RolePermission {
+  roleId       String     @db.Uuid
+  permissionId String     @db.Uuid
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@id([roleId, permissionId])
+  @@index([permissionId])
+}
+
+model Team {
+  id          String       @id @default(uuid()) @db.Uuid
+  name        String       @db.VarChar(120)
+  code        String       @unique @db.VarChar(40)
+  description String?      @db.VarChar(500)
+  status      TeamStatus   @default(ACTIVE)
+  createdAt   DateTime     @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime     @updatedAt @db.Timestamptz(6)
+  members     TeamMember[]
+}
+
+model TeamMember {
+  id       String           @id @default(uuid()) @db.Uuid
+  teamId   String           @db.Uuid
+  userId   String           @db.Uuid
+  joinedAt DateTime         @default(now()) @db.Timestamptz(6)
+  status   TeamMemberStatus @default(ACTIVE)
+  team     Team             @relation(fields: [teamId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  user     User             @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@unique([teamId, userId])
+  @@index([userId, status])
+  @@index([teamId, status])
+}
+
+model AuthSession {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @db.Uuid
+  tokenHash  String    @unique @db.VarChar(128)
+  expiresAt  DateTime  @db.Timestamptz(6)
+  revokedAt  DateTime? @db.Timestamptz(6)
+  deviceInfo String?   @db.VarChar(500)
+  createdAt  DateTime  @default(now()) @db.Timestamptz(6)
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([userId, revokedAt, expiresAt])
+  @@index([expiresAt])
+}
+
+
+model Invitation {
+  id          String           @id @default(uuid()) @db.Uuid
+  userId      String           @db.Uuid
+  invitedById String           @db.Uuid
+  tokenHash   String           @unique @db.VarChar(64)
+  status      InvitationStatus @default(PENDING)
+  expiresAt   DateTime         @db.Timestamptz(6)
+  acceptedAt  DateTime?        @db.Timestamptz(6)
+  revokedAt   DateTime?        @db.Timestamptz(6)
+  createdAt   DateTime         @default(now()) @db.Timestamptz(6)
+  user        User             @relation("InvitationInvitee", fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  invitedBy   User             @relation("InvitationInviter", fields: [invitedById], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([userId, status])
+  @@index([invitedById, createdAt])
+  @@index([status, expiresAt])
+}
+
+model ContactEnquiry {
+  id             String               @id @default(uuid()) @db.Uuid
+  name           String               @db.VarChar(80)
+  email          String               @db.VarChar(320)
+  phone          String?              @db.VarChar(40)
+  service        String               @db.VarChar(120)
+  message        String               @db.VarChar(2000)
+  status         ContactEnquiryStatus @default(NEW)
+  idempotencyKey String               @unique @db.VarChar(80)
+  requestHash    String               @db.Char(64)
+  createdAt      DateTime             @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime             @updatedAt @db.Timestamptz(6)
+  emailOutbox    EmailOutbox[]
+
+  @@index([status, createdAt])
+  @@index([email, createdAt])
+}
+
+model EmailVerificationChallenge {
+  id          String    @id @default(uuid()) @db.Uuid
+  userId      String    @unique @db.Uuid
+  codeHash    String    @db.Char(64)
+  expiresAt   DateTime  @db.Timestamptz(6)
+  attempts    Int       @default(0)
+  lastSentAt  DateTime  @db.Timestamptz(6)
+  consumedAt  DateTime? @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @db.Timestamptz(6)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  emailOutbox EmailOutbox[]
+
+  @@index([expiresAt, consumedAt])
+}
+
+model EmailOutbox {
+  id            String           @id @default(uuid()) @db.Uuid
+  kind          EmailOutboxKind
+  status        EmailOutboxStatus @default(PENDING)
+  recipient     String           @db.VarChar(320)
+  encryptedData String           @db.Text
+  idempotencyKey String          @unique @db.VarChar(120)
+  enquiryId     String?          @db.Uuid
+  challengeId   String?          @db.Uuid
+  attempts      Int              @default(0)
+  availableAt   DateTime         @default(now()) @db.Timestamptz(6)
+  lockedAt      DateTime?        @db.Timestamptz(6)
+  sentAt        DateTime?        @db.Timestamptz(6)
+  lastErrorCode String?          @db.VarChar(80)
+  createdAt     DateTime         @default(now()) @db.Timestamptz(6)
+  enquiry       ContactEnquiry?  @relation(fields: [enquiryId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  challenge     EmailVerificationChallenge? @relation(fields: [challengeId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([status, availableAt])
+  @@index([enquiryId])
+  @@index([challengeId])
+}
