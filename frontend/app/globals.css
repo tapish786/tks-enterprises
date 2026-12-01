@@ -2,7 +2,12 @@
 
 :root {
   --background: #ffffff;
-  --foreground: #171717;
+  --foreground: #0f172a;
+  --tks-blue: #2563eb;
+  --tks-blue-dark: #1d4ed8;
+  --surface-subtle: #f8fafc;
+  --border-default: #e2e8f0;
+  --text-muted: #64748b;
 }
 
 @theme inline {
@@ -10,6 +15,11 @@
   --color-foreground: var(--foreground);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
+  --color-tks-blue: var(--tks-blue);
+  --color-tks-blue-dark: var(--tks-blue-dark);
+  --color-surface-subtle: var(--surface-subtle);
+  --color-border-default: var(--border-default);
+  --color-text-muted: var(--text-muted);
 }
 
 @media (prefers-color-scheme: dark) {

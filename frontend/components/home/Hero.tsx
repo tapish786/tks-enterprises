@@ -16,7 +16,8 @@ function CountUp({ to, decimals = 0, prefix = "", delay = 0, duration = 1400 }: 
 
   useEffect(() => {
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      return;
+      const frame = window.requestAnimationFrame(() => setValue(to));
+      return () => window.cancelAnimationFrame(frame);
     }
     let raf = 0;
     let start = 0;

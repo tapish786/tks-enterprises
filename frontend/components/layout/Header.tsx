@@ -10,7 +10,7 @@ const services = [
   ["WordPress Development", "/services/wordpress-development"],
   ["Website Maintenance", "/services/website-maintenance"],
 ];
-const links = [["Home", "/"], ["Our Work", "/work"], ["About", "/about"], ["Blog", "/blog"], ["Contact", "/contact"]];
+const links = [["Home", "/"], ["Our Work", "/work"], ["About", "/about"], ["Blog", "/blog"], ["Contact", "/contact"], ["Sign in", "/login"]];
 const itemClass = "relative rounded-md px-3 py-2 text-sm font-medium text-slate-600 transition-colors duration-200 ease-out after:absolute after:bottom-1 after:left-3 after:h-px after:w-0 after:bg-blue-600 after:transition-[width] after:duration-200 after:ease-out hover:text-blue-700 hover:after:w-[calc(100%-1.5rem)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 motion-reduce:transition-none motion-reduce:after:transition-none";
 const ctaClass = "group inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 text-sm font-semibold text-white shadow-sm transition-all duration-200 ease-out hover:-translate-y-px hover:bg-blue-700 hover:shadow-md hover:shadow-blue-600/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 motion-reduce:transform-none motion-reduce:transition-none";
 
