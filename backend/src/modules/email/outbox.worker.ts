@@ -5,6 +5,23 @@ import { OUTBOX_STALE_LOCK_MS } from './outbox.constants.js';
 import { SmtpDeliveryError, SmtpService, smtpIsConfigured, type OutboundEmail } from './smtp.service.js';
 
 const MAX_ATTEMPTS = 8;
+const POLL_CONNECTION_CODES = new Set([
+  'P1000', 'P1001', 'P1002', 'P1008', 'P1017', 'P2024',
+  'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN',
+]);
+const POLL_SCHEMA_CODES = new Set(['P2021', 'P2022']);
+
+export function categorizeOutboxPollError(error: unknown):
+  | 'OUTBOX_POLL_CONNECTION_FAILED'
+  | 'OUTBOX_POLL_QUERY_FAILED'
+  | 'OUTBOX_POLL_UNKNOWN_FAILED' {
+  const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+    ? error.code.toUpperCase()
+    : '';
+  if (POLL_CONNECTION_CODES.has(code)) return 'OUTBOX_POLL_CONNECTION_FAILED';
+  if (POLL_SCHEMA_CODES.has(code) || /^P\d{4}$/.test(code)) return 'OUTBOX_POLL_QUERY_FAILED';
+  return 'OUTBOX_POLL_UNKNOWN_FAILED';
+}
 
 interface OutboxRecord {
   id: string;
@@ -135,7 +152,9 @@ export class EmailOutboxWorker {
 export function startEmailOutboxWorker(getClient: () => PrismaClient): () => void {
   const worker = new EmailOutboxWorker(getClient);
   const poll = () => {
-    void worker.processBatch().catch(() => logSafeDiagnostic('Email outbox poll failed', 'OUTBOX_POLL_FAILED'));
+    void worker.processBatch().catch((error: unknown) => {
+      logSafeDiagnostic('Email outbox poll failed', categorizeOutboxPollError(error));
+    });
   };
   const timer = setInterval(poll, 5_000);
   timer.unref();

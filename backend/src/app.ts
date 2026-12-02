@@ -19,6 +19,10 @@ import { PrismaRegistrationRepository } from './modules/auth/registration.reposi
 import { createRegistrationRouter } from './modules/auth/registration.router.js';
 import type { RegistrationRepository } from './modules/auth/registration.service.js';
 import { RegistrationService } from './modules/auth/registration.service.js';
+import { createCustomerProfileRouter } from './modules/auth/customer-profile.router.js';
+import { PrismaCustomerProfileRepository } from './modules/auth/customer-profile.repository.js';
+import type { CustomerProfileRepository } from './modules/auth/customer-profile.service.js';
+import { CustomerProfileService } from './modules/auth/customer-profile.service.js';
 import { createContactRouter } from './modules/contact/contact.router.js';
 import { PrismaContactRepository } from './modules/contact/contact.repository.js';
 import { ContactSubmissionConflictError, ContactService, type ContactRepository } from './modules/contact/contact.service.js';
@@ -134,6 +138,7 @@ export interface AppOptions {
   roleAdminRepository?: RoleAdminRepository;
   contactRepository?: ContactRepository;
   registrationRepository?: RegistrationRepository;
+  customerProfileRepository?: CustomerProfileRepository;
   authServiceOptions?: AuthServiceOptions;
 }
 
@@ -147,6 +152,9 @@ export function createApp(options: AppOptions = {}) {
   });
   const contactService = new ContactService(options.contactRepository ?? new PrismaContactRepository(getPrismaClient));
   const registrationService = new RegistrationService(options.registrationRepository ?? new PrismaRegistrationRepository(getPrismaClient));
+  const customerProfileService = new CustomerProfileService(
+    options.customerProfileRepository ?? new PrismaCustomerProfileRepository(getPrismaClient),
+  );
 
   app.use(helmet());
   app.use(corsMiddleware);
@@ -167,6 +175,7 @@ export function createApp(options: AppOptions = {}) {
 
   app.use('/api/v1/auth', createAuthRouter(authService, invitationService));
   app.use('/api/v1/auth', createRegistrationRouter(registrationService));
+  app.use('/api/v1/customer', createCustomerProfileRouter(authService, customerProfileService));
   app.use('/api/v1/contact', createContactRouter(contactService));
   app.use('/api/v1/admin', createRoleAdminRouter(
     authService,

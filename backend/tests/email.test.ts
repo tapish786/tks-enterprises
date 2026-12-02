@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import type { PrismaClient } from '../src/generated/prisma/client.js';
 import { decryptOutboxMessage, encryptOutboxMessage } from '../src/modules/email/email.crypto.js';
-import { EmailOutboxWorker } from '../src/modules/email/outbox.worker.js';
+import { categorizeOutboxPollError, EmailOutboxWorker } from '../src/modules/email/outbox.worker.js';
 import { categorizeSmtpError, SmtpDeliveryError, SmtpService, type OutboundEmail } from '../src/modules/email/smtp.service.js';
 
 const environmentKeys = [
@@ -34,6 +34,12 @@ after(() => {
 });
 
 describe('encrypted email outbox', () => {
+  it('categorizes outbox poll failures without exposing exception details', () => {
+    assert.equal(categorizeOutboxPollError({ code: 'P1001', message: 'PRIVATE_DATABASE_HOST' }), 'OUTBOX_POLL_CONNECTION_FAILED');
+    assert.equal(categorizeOutboxPollError({ code: 'P2021', message: 'PRIVATE_SCHEMA_DETAILS' }), 'OUTBOX_POLL_QUERY_FAILED');
+    assert.equal(categorizeOutboxPollError(new Error('PRIVATE_DATABASE_ERROR')), 'OUTBOX_POLL_UNKNOWN_FAILED');
+  });
+
   it('encrypts and authenticates outbox messages', () => {
     const value = { to: 'team@example.test', subject: 'Test', text: 'Private body' };
     const encrypted = encryptOutboxMessage(value);
