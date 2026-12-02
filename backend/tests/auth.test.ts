@@ -4,6 +4,7 @@ import { after, before, describe, it } from 'node:test';
 import argon2 from 'argon2';
 import type { Request, Response } from 'express';
 import { createApp } from '../src/app.js';
+import type { PrismaClient } from '../src/generated/prisma/client.js';
 import {
   createCsrfToken,
   createSessionToken,
@@ -15,6 +16,8 @@ import {
   verifyCsrfToken,
 } from '../src/modules/auth/auth.crypto.js';
 import { requirePermissions } from '../src/modules/auth/auth.middleware.js';
+import { PrismaAuthRepository } from '../src/modules/auth/auth.repository.js';
+import { AuthError, AuthService } from '../src/modules/auth/auth.service.js';
 import type {
   AuthRepository,
   AuthSessionRecord,
@@ -148,6 +151,16 @@ describe('auth API', () => {
     baseUrl = running.baseUrl;
   });
 
+  it('serves the health endpoint promptly without requiring database access', async () => {
+    const startedAt = performance.now();
+    const response = await fetch(`${baseUrl}/api/v1/health`);
+    const elapsedMs = performance.now() - startedAt;
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { success: true, data: { status: 'ok' } });
+    assert.ok(elapsedMs < 1_000, `health endpoint took ${elapsedMs.toFixed(0)}ms`);
+  });
+
   after(async () => {
     await closeServer(server);
   });
@@ -171,6 +184,7 @@ describe('auth API', () => {
     };
     assert.equal(payload.success, true);
     assert.equal(payload.data.user.email, user.email);
+    assert.equal(payload.data.user.roleCode, user.roleCode);
     assert.deepEqual(payload.data.user.permissions, ['projects.read', 'teams.view']);
     assert.equal('passwordHash' in payload.data.user, false);
     assert.ok(payload.data.csrfToken);
@@ -292,6 +306,69 @@ describe('permission middleware', () => {
     const denied = await runPermissionCheck(['projects.read'], 'projects.read', 'finance.view');
     assert.equal(allowed, undefined);
     assert.equal(denied?.status, 403);
+  });
+});
+
+describe('sign-in account state and persistence', () => {
+  it('rejects pending, suspended, and disabled users without creating sessions', async () => {
+    for (const status of ['PENDING_VERIFICATION', 'SUSPENDED', 'DISABLED']) {
+      let sessionsCreated = 0;
+      const repository: AuthRepository = {
+        async findUserByEmail() {
+          return { ...user, status, passwordHash: '$argon2id$test-hash' };
+        },
+        async createSession() {
+          sessionsCreated += 1;
+          return { id: 'session-1' };
+        },
+        async findActiveSession() { return null; },
+        async revokeSession() {},
+      };
+      const service = new AuthService(repository, {
+        csrfSecret,
+        passwordVerifier: async () => true,
+      });
+
+      await assert.rejects(service.login(user.email, password), (error) => {
+        assert.ok(error instanceof AuthError);
+        assert.equal(error.status, 401);
+        assert.equal(error.message, 'Invalid email or password');
+        return true;
+      });
+      assert.equal(sessionsCreated, 0);
+    }
+  });
+
+  it('creates the session and updates lastLoginAt in the same Prisma transaction', async () => {
+    const now = new Date('2026-12-02T12:00:00.000Z');
+    const operations: string[] = [];
+    const prisma = {
+      async $transaction<T>(callback: (transaction: any) => Promise<T>) {
+        return callback({
+          authSession: { async create(args: any) {
+            operations.push('session');
+            assert.equal(args.data.userId, 'user-1');
+            assert.equal(args.data.tokenHash, 'a'.repeat(64));
+            assert.equal(args.data.expiresAt.getTime(), now.getTime() + SESSION_LIFETIME_MS);
+            return { id: 'session-1' };
+          } },
+          user: { async update(args: any) {
+            operations.push('last-login');
+            assert.deepEqual(args, { where: { id: 'user-1' }, data: { lastLoginAt: now } });
+          } },
+        });
+      },
+    } as unknown as PrismaClient;
+    const repository = new PrismaAuthRepository(() => prisma);
+
+    const created = await repository.createSession({
+      userId: 'user-1',
+      tokenHash: 'a'.repeat(64),
+      expiresAt: new Date(now.getTime() + SESSION_LIFETIME_MS),
+      createdAt: now,
+    });
+    assert.deepEqual(created, { id: 'session-1' });
+    assert.deepEqual(operations, ['session', 'last-login']);
   });
 });
 

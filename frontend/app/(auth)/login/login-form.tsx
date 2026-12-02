@@ -3,6 +3,7 @@
 import { useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { signIn } from '@/lib/auth-client';
+import { getAuthenticatedDestination } from '@/lib/auth-routing';
 
 export default function LoginForm() {
   const router = useRouter();
@@ -17,9 +18,9 @@ export default function LoginForm() {
     setError(null);
     setPending(true);
     try {
-      await signIn(email.trim(), password);
+      const user = await signIn(email.trim(), password);
       setPassword('');
-      router.replace('/dashboard');
+      router.replace(getAuthenticatedDestination(user));
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Unable to sign in. Please try again.');
     } finally {

@@ -19,7 +19,13 @@ export function getPrismaClient(): PrismaClient {
   }
 
   prismaClient = new PrismaClient({
-    adapter: new PrismaPg({ connectionString }),
+    // Bound connection acquisition and individual driver queries so a lost
+    // Neon connection cannot leave an API handler waiting indefinitely.
+    adapter: new PrismaPg({
+      connectionString,
+      connectionTimeoutMillis: 10_000,
+      query_timeout: 30_000,
+    }),
   });
 
   if (process.env.NODE_ENV !== 'production') {

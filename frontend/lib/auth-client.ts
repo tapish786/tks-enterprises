@@ -2,7 +2,16 @@ export interface AuthUser {
   id: string;
   email: string;
   displayName: string;
+  roleCode: string;
   permissions: string[];
+}
+
+export interface CustomerProfile {
+  id: string;
+  email: string;
+  displayName: string;
+  emailVerifiedAt: string | null;
+  createdAt: string;
 }
 
 interface AuthSuccessResponse {
@@ -29,6 +38,7 @@ export class AuthClientError extends Error {
 
 let csrfToken: string | null = null;
 let csrfTokenVersion = 0;
+const AUTH_REQUEST_TIMEOUT_MS = 20_000;
 
 function getApiBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_API_URL;
@@ -47,6 +57,7 @@ function isAuthUser(value: unknown): value is AuthUser {
     typeof value.id === 'string' &&
     typeof value.email === 'string' &&
     typeof value.displayName === 'string' &&
+    typeof value.roleCode === 'string' &&
     Array.isArray(value.permissions) &&
     value.permissions.every((permission) => typeof permission === 'string')
   );
@@ -83,8 +94,14 @@ async function requestAuth(path: string, init: RequestInit): Promise<{ response:
 
   let response: Response;
   try {
-    response = await fetch(apiUrl, init);
-  } catch {
+    response = await fetch(apiUrl, {
+      ...init,
+      signal: init.signal ?? AbortSignal.timeout(AUTH_REQUEST_TIMEOUT_MS),
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'TimeoutError') {
+      throw new AuthClientError('The authentication service took too long to respond. Please try again.', null);
+    }
     throw new AuthClientError('Unable to reach the authentication service. Please try again.', null);
   }
 
@@ -182,6 +199,46 @@ export async function acceptInvitation(token: string, password: string): Promise
   const data = requireUserSuccess(response, result, 'Unable to accept this invitation. Please try again.');
   if (requestVersion === csrfTokenVersion) csrfToken = data.csrfToken;
   return data.user;
+}
+
+function isCustomerProfile(value: unknown): value is CustomerProfile {
+  return isRecord(value)
+    && typeof value.id === 'string'
+    && typeof value.email === 'string'
+    && typeof value.displayName === 'string'
+    && (value.emailVerifiedAt === null || typeof value.emailVerifiedAt === 'string')
+    && typeof value.createdAt === 'string';
+}
+
+function requireCustomerProfileSuccess(response: Response, result: AuthResponse): CustomerProfile {
+  if (!response.ok || !result.success) {
+    throw new AuthClientError(result.success ? 'Unable to load your customer profile.' : result.error.message, response.status);
+  }
+  if (!isCustomerProfile(result.data.profile)) {
+    throw new AuthClientError('The server returned an invalid profile response.', response.status);
+  }
+  return result.data.profile;
+}
+
+export async function loadCustomerProfile(): Promise<CustomerProfile> {
+  const { response, result } = await requestAuth('/customer/profile', {
+    method: 'GET',
+    credentials: 'include',
+    cache: 'no-store',
+  });
+  return requireCustomerProfileSuccess(response, result);
+}
+
+export async function updateCustomerProfile(displayName: string): Promise<CustomerProfile> {
+  if (!csrfToken) await loadCurrentUser();
+  const { response, result } = await requestAuth('/customer/profile', {
+    method: 'PATCH',
+    credentials: 'include',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken ?? '' },
+    body: JSON.stringify({ displayName }),
+  });
+  return requireCustomerProfileSuccess(response, result);
 }
 
 async function publicPost<T extends Record<string, unknown>>(

@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useState, type FormEvent } from 'react';
 import { acceptInvitation } from '@/lib/auth-client';
+import { getAuthenticatedDestination } from '@/lib/auth-routing';
 
 export default function AcceptInvitationForm({ token }: { token: string }) {
   const router = useRouter();
@@ -23,11 +24,11 @@ export default function AcceptInvitationForm({ token }: { token: string }) {
     }
     setPending(true);
     try {
-      await acceptInvitation(token, password);
+      const user = await acceptInvitation(token, password);
       setPassword('');
       setConfirmation('');
       setDone(true);
-      router.replace('/dashboard');
+      router.replace(getAuthenticatedDestination(user));
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Unable to accept this invitation.');
     } finally {

@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useAuth } from '@/components/auth/auth-provider';
@@ -15,6 +15,12 @@ export function ErpShell({ children }: { children: ReactNode }) {
   const [navigationOpenForPath, setNavigationOpenForPath] = useState<string | null>(null);
   const navigationOpen = navigationOpenForPath === pathname;
   const navigationButtonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (state.status === 'authenticated' && state.user.roleCode === 'CUSTOMER') {
+      router.replace('/account');
+    }
+  }, [router, state]);
 
   if (state.status === 'loading') {
     return (
@@ -48,12 +54,16 @@ export function ErpShell({ children }: { children: ReactNode }) {
     );
   }
 
+  if (state.status === 'authenticated' && state.user.roleCode === 'CUSTOMER') {
+    return <main aria-busy="true" aria-label="Opening your customer account" className="grid min-h-screen place-items-center bg-slate-50 p-6"><p className="text-sm text-slate-600">Opening your customer account…</p></main>;
+  }
+
   if (state.status === 'authenticated' && state.user.permissions.length === 0) {
     return (
       <main className="grid min-h-screen place-items-center bg-slate-50 p-5">
         <section aria-labelledby="customer-access-heading" className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
-          <h1 id="customer-access-heading" className="text-xl font-semibold tracking-tight text-slate-950">ERP workspace access unavailable</h1>
-          <p className="mt-2 text-sm leading-6 text-slate-600">This customer account does not include employee workspace access.</p>
+          <h1 id="customer-access-heading" className="text-xl font-semibold tracking-tight text-slate-950">Workspace access unavailable</h1>
+          <p className="mt-2 text-sm leading-6 text-slate-600">No employee workspace permissions are assigned to this account.</p>
           <button type="button" onClick={async () => { await signOut(); router.replace('/login'); }} className="mt-6 inline-flex min-h-11 w-full items-center justify-center rounded-xl bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2">Sign out</button>
         </section>
       </main>

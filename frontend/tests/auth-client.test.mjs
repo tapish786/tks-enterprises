@@ -4,8 +4,13 @@ import {
   acceptInvitation,
   AuthClientError,
   loadCurrentUser,
+  loadCustomerProfile,
+  registerCustomer,
+  resendVerification,
   signIn,
   signOut,
+  updateCustomerProfile,
+  verifyEmail,
 } from '../lib/auth-client.ts';
 
 process.env.NEXT_PUBLIC_API_URL = 'https://api.example.test/api/v1';
@@ -15,6 +20,7 @@ const user = {
   id: 'user-1',
   email: 'person@example.test',
   displayName: 'Test Person',
+  roleCode: 'DEVELOPER',
   permissions: ['projects.read', 'teams.read'],
 };
 const success = {
@@ -68,6 +74,70 @@ test('invalid credentials are surfaced safely with the API status', async () => 
     assert.equal(error.message, 'Invalid email or password');
     return true;
   });
+});
+
+test('registration posts the customer details without credentials and validates its response', async () => {
+  let request;
+  globalThis.fetch = async (url, init) => {
+    request = { url: String(url), init };
+    return jsonResponse({
+      success: true,
+      data: { message: 'If this address can be registered, you will receive a verification code shortly.' },
+    }, 202);
+  };
+
+  const message = await registerCustomer({
+    displayName: 'Test Customer',
+    email: 'person@example.test',
+    password: 'a secure test passphrase',
+  });
+
+  assert.equal(request.url, 'https://api.example.test/api/v1/auth/register');
+  assert.equal(request.init.method, 'POST');
+  assert.equal(request.init.credentials, 'omit');
+  assert.deepEqual(JSON.parse(request.init.body), {
+    displayName: 'Test Customer',
+    email: 'person@example.test',
+    password: 'a secure test passphrase',
+  });
+  assert.match(message, /verification code shortly/);
+  assert.ok(request.init.signal instanceof AbortSignal);
+  assert.equal(request.init.signal.aborted, false);
+});
+
+test('authentication requests report a controlled timeout instead of remaining pending', async () => {
+  globalThis.fetch = async (_url, init) => {
+    assert.ok(init.signal instanceof AbortSignal);
+    throw new DOMException('request timed out', 'TimeoutError');
+  };
+
+  await assert.rejects(registerCustomer({
+    displayName: 'Test Customer',
+    email: 'person@example.test',
+    password: 'a secure test passphrase',
+  }), (error) => {
+    assert.ok(error instanceof AuthClientError);
+    assert.match(error.message, /took too long to respond/);
+    return true;
+  });
+});
+
+test('verification and resend use the public auth endpoints and surface safe API errors', async () => {
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url: String(url), init });
+    return requests.length === 1
+      ? jsonResponse({ success: true, data: { message: 'Email verified. You can now sign in.' } })
+      : jsonResponse({ success: false, error: { message: 'The verification code is invalid or expired.' } }, 400);
+  };
+
+  assert.match(await verifyEmail({ email: 'person@example.test', code: '123456' }), /verified/);
+  await assert.rejects(resendVerification('person@example.test'), /invalid or expired/);
+  assert.equal(requests[0].url, 'https://api.example.test/api/v1/auth/verify-email');
+  assert.equal(requests[0].init.credentials, 'omit');
+  assert.deepEqual(JSON.parse(requests[0].init.body), { email: 'person@example.test', code: '123456' });
+  assert.equal(requests[1].url, 'https://api.example.test/api/v1/auth/resend-verification');
+  assert.deepEqual(JSON.parse(requests[1].init.body), { email: 'person@example.test' });
 });
 
 test('session restoration calls /me without caching and retains the returned CSRF token', async () => {
@@ -167,6 +237,50 @@ test('expired and already-used invitations plus an unavailable API produce recov
 
   globalThis.fetch = async () => { throw new TypeError('network unavailable'); };
   await assert.rejects(loadCurrentUser(), /Unable to reach the authentication service/);
+});
+
+test('customer profile reads are credentialed and profile updates retain CSRF in memory', async () => {
+  const profile = {
+    id: user.id,
+    email: user.email,
+    displayName: 'Test Person',
+    emailVerifiedAt: '2026-12-01T10:00:00.000Z',
+    createdAt: '2026-12-01T09:00:00.000Z',
+  };
+  const requests = [];
+  globalThis.fetch = async (url, init = {}) => {
+    requests.push({ url: String(url), init });
+    if (requests.length === 1) return jsonResponse(success);
+    if (requests.length === 2) return jsonResponse({ success: true, data: { profile } });
+    return jsonResponse({ success: true, data: { profile: { ...profile, displayName: 'Updated Customer' } } });
+  };
+
+  await loadCurrentUser();
+  assert.deepEqual(await loadCustomerProfile(), profile);
+  assert.equal(requests[1].url, 'https://api.example.test/api/v1/customer/profile');
+  assert.equal(requests[1].init.credentials, 'include');
+  assert.equal(requests[1].init.cache, 'no-store');
+  assert.deepEqual(await updateCustomerProfile('Updated Customer'), { ...profile, displayName: 'Updated Customer' });
+  assert.equal(requests[2].url, 'https://api.example.test/api/v1/customer/profile');
+  assert.equal(requests[2].init.method, 'PATCH');
+  assert.equal(requests[2].init.credentials, 'include');
+  assert.equal(requests[2].init.headers['X-CSRF-Token'], 'session-bound-csrf-token');
+  assert.deepEqual(JSON.parse(requests[2].init.body), { displayName: 'Updated Customer' });
+});
+
+test('customer profile client rejects unauthorized responses and malformed profile data', async () => {
+  globalThis.fetch = async () => jsonResponse({
+    success: false,
+    error: { message: 'Customer account required' },
+  }, 403);
+  await assert.rejects(loadCustomerProfile(), (error) => {
+    assert.ok(error instanceof AuthClientError);
+    assert.equal(error.status, 403);
+    return true;
+  });
+
+  globalThis.fetch = async () => jsonResponse({ success: true, data: { profile: { email: 'not-a-profile' } } });
+  await assert.rejects(loadCustomerProfile(), /invalid profile response/);
 });
 
 test('malformed successful JSON is rejected instead of being trusted as an AuthUser', async () => {

@@ -35,6 +35,7 @@ export interface PublicAuthUser {
   id: string;
   email: string;
   displayName: string;
+  roleCode: string;
   permissions: string[];
 }
 
@@ -60,6 +61,7 @@ export function toPublicAuthUser(user: AuthUserRecord): PublicAuthUser {
     id: user.id,
     email: user.email,
     displayName: user.displayName,
+    roleCode: user.roleCode,
     permissions: [...user.permissions].sort(),
   };
 }
