@@ -10,13 +10,14 @@ export interface OutboxStatusRecord {
   createdAt: Date;
   sentAt: Date | null;
   nextAttemptAt: Date;
+  lastErrorCode: string | null;
 }
 
 export interface OutboxStatusSummary {
   total: number;
   countsByStatus: Record<string, number>;
   sentAtCount: number;
-  /** Rows meeting the worker's database eligibility conditions; SMTP configuration is not checked. */
+  /** Rows meeting the worker's database eligibility conditions; provider configuration is not checked. */
   retryEligibleCount: number;
   latest: OutboxStatusRecord[];
 }
@@ -42,7 +43,7 @@ export async function getOutboxStatusSummary(
     prisma.emailOutbox.findMany({
       orderBy: { createdAt: 'desc' },
       take: 10,
-      select: { status: true, attempts: true, createdAt: true, sentAt: true, availableAt: true },
+      select: { status: true, attempts: true, createdAt: true, sentAt: true, availableAt: true, lastErrorCode: true },
     }),
   ]);
 
@@ -62,8 +63,22 @@ export async function getOutboxStatusSummary(
       createdAt: row.createdAt,
       sentAt: row.sentAt,
       nextAttemptAt: row.availableAt,
+      lastErrorCode: safeLastErrorCode(row.lastErrorCode),
     })),
   };
+}
+
+const SAFE_OUTBOX_ERROR_CODES = new Set([
+  'DELIVERY_FAILED', 'DELIVERY_OUTCOME_UNKNOWN', 'SUPERSEDED',
+  'OUTBOX_DECRYPTION_FAILED', 'OUTBOX_VALIDATION_FAILED',
+  'BREVO_AUTH_FAILED', 'BREVO_AUTHORIZATION_FAILED', 'BREVO_CONFIGURATION_FAILED',
+  'BREVO_CONNECTION_FAILED', 'BREVO_RATE_LIMITED', 'BREVO_PROVIDER_FAILED',
+  'BREVO_PROVIDER_REJECTED', 'BREVO_UNKNOWN_FAILED',
+]);
+
+function safeLastErrorCode(value: string | null): string | null {
+  if (value === null) return null;
+  return SAFE_OUTBOX_ERROR_CODES.has(value) ? value : 'OTHER';
 }
 
 function formatTimestamp(value: Date | null): string {
@@ -77,9 +92,9 @@ export function formatOutboxStatusSummary(summary: OutboxStatusSummary): string 
     'Counts by status:',
     ...Object.entries(summary.countsByStatus).map(([status, count]) => `  ${status}: ${count}`),
     `Records with sentAt: ${summary.sentAtCount}`,
-    `Retry-eligible now (queue conditions; SMTP not checked): ${summary.retryEligibleCount}`,
+    `Retry-eligible now (queue conditions; provider configuration not checked): ${summary.retryEligibleCount}`,
     'Latest 10 records:',
-    'STATUS | ATTEMPTS | CREATED_AT | SENT_AT | NEXT_ATTEMPT_AT',
+    'STATUS | ATTEMPTS | CREATED_AT | SENT_AT | NEXT_ATTEMPT_AT | LAST_ERROR',
   ];
 
   for (const record of summary.latest) {
@@ -89,6 +104,7 @@ export function formatOutboxStatusSummary(summary: OutboxStatusSummary): string 
       record.createdAt.toISOString(),
       formatTimestamp(record.sentAt),
       record.nextAttemptAt.toISOString(),
+      record.lastErrorCode ?? '-',
     ].join(' | '));
   }
 

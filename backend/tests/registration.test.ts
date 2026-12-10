@@ -248,6 +248,43 @@ describe('Prisma registration repository contract', () => {
     assert.equal(writes, 0);
   });
 
+  it('propagates an outbox insert failure so the registration transaction rolls back', async () => {
+    const now = new Date('2026-12-02T12:00:00.000Z');
+    let userCreated = false;
+    let transactionRolledBack = false;
+    const input: Parameters<RegistrationRepository['createPendingCustomer']>[0] = {
+      ...requestInput,
+      passwordHash: '$argon2id$hash',
+      challengeId: '00000000-0000-4000-8000-000000000099',
+      codeHash: 'a'.repeat(64),
+      expiresAt: new Date(now.getTime() + VERIFICATION_TTL_MS),
+      now,
+      outboxIdempotencyKey: 'verification:rollback-test',
+      encryptedEmail: 'encrypted-test-payload',
+    };
+    const prisma = {
+      async $transaction<T>(callback: (transaction: any) => Promise<T>) {
+        try {
+          return await callback({
+            role: { async findUnique() { return { id: 'customer-role-id' }; } },
+            user: {
+              async findFirst() { return null; },
+              async create() { userCreated = true; },
+            },
+            emailOutbox: { async create() { throw new Error('mock outbox insert failed'); } },
+          });
+        } catch (error) {
+          transactionRolledBack = true;
+          throw error;
+        }
+      },
+    } as unknown as PrismaClient;
+
+    await assert.rejects(new PrismaRegistrationRepository(() => prisma).createPendingCustomer(input), /mock outbox insert failed/);
+    assert.equal(userCreated, true);
+    assert.equal(transactionRolledBack, true);
+  });
+
   it('activates a pending user once, consumes the OTP, and rejects replay', async () => {
     const challengeId = '00000000-0000-4000-8000-000000000011';
     const now = new Date('2026-12-02T12:00:00.000Z');

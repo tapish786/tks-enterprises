@@ -34,22 +34,28 @@ const shutdown = (signal: NodeJS.Signals): void => {
   if (shuttingDown) return;
 
   shuttingDown = true;
-  stopEmailWorker();
   console.log(`${signal} received; closing HTTP server`);
 
-  server.close((error) => {
-    if (error) {
-      console.error('Error while closing HTTP server:', error);
-      process.exitCode = 1;
-    }
-
-    void disconnectPrisma().catch(() => {
-      console.error('Failed to close the Prisma database client cleanly.');
-      process.exitCode = 1;
+  const serverClosed = new Promise<void>((resolve) => {
+    server.close((error) => {
+      if (error) {
+        console.error('Error while closing HTTP server:', error);
+        process.exitCode = 1;
+      }
+      resolve();
     });
   });
-
   server.closeIdleConnections();
+
+  void (async () => {
+    try {
+      await Promise.all([stopEmailWorker(), serverClosed]);
+      await disconnectPrisma();
+    } catch {
+      console.error('Failed to close the Prisma database client cleanly.');
+      process.exitCode = 1;
+    }
+  })();
 };
 
 process.once('SIGINT', shutdown);

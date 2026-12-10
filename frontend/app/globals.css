@@ -34,3 +34,38 @@ body {
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
 }
+
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes avatar-in {
+  from { opacity: 0; transform: scale(.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes badge-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes message-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.customer-motion .animate-rise-in { animation: rise-in 300ms cubic-bezier(.2,.7,.2,1) both; }
+.customer-motion .animate-avatar-in { animation: avatar-in 240ms ease-out both; }
+.customer-motion .animate-badge-in { animation: badge-in 220ms ease-out 80ms both; }
+.customer-motion .animate-message-in { animation: message-in 220ms ease-out both; }
+
+@media (prefers-reduced-motion: reduce) {
+  .customer-motion *, .customer-motion *::before, .customer-motion *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+  .customer-motion button:hover, .customer-motion a:hover { transform: none !important; }
+}

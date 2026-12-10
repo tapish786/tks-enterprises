@@ -2,26 +2,22 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import type { PrismaClient } from '../src/generated/prisma/client.js';
 import { decryptOutboxMessage, encryptOutboxMessage } from '../src/modules/email/email.crypto.js';
-import { categorizeOutboxPollError, EmailOutboxWorker } from '../src/modules/email/outbox.worker.js';
-import { categorizeSmtpError, SmtpDeliveryError, SmtpService, type OutboundEmail } from '../src/modules/email/smtp.service.js';
+import { categorizeOutboxPollError, EmailOutboxWorker, startEmailOutboxWorker } from '../src/modules/email/outbox.worker.js';
+import { BrevoDeliveryError, BrevoService, brevoIsConfigured, categorizeBrevoError, type OutboundEmail } from '../src/modules/email/brevo.service.js';
 
 const environmentKeys = [
   'OUTBOX_ENCRYPTION_KEY',
-  'SMTP_HOST',
-  'SMTP_PORT',
-  'SMTP_USER',
-  'SMTP_PASSWORD',
-  'SMTP_FROM',
+  'BREVO_API_KEY',
+  'BREVO_SENDER_EMAIL',
+  'BREVO_SENDER_NAME',
 ] as const;
 const savedEnvironment = Object.fromEntries(environmentKeys.map((key) => [key, process.env[key]]));
 
 function configureTestEmailEnvironment() {
   process.env.OUTBOX_ENCRYPTION_KEY = Buffer.alloc(32, 17).toString('base64');
-  process.env.SMTP_HOST = 'smtp.example.test';
-  process.env.SMTP_PORT = '587';
-  process.env.SMTP_USER = 'test-user';
-  process.env.SMTP_PASSWORD = 'test-password';
-  process.env.SMTP_FROM = 'TKS Tests <notifications@example.test>';
+  process.env.BREVO_API_KEY = 'test-api-key';
+  process.env.BREVO_SENDER_EMAIL = 'notifications@example.test';
+  process.env.BREVO_SENDER_NAME = 'TKS Tests';
 }
 
 before(configureTestEmailEnvironment);
@@ -65,72 +61,108 @@ describe('encrypted email outbox', () => {
     }
   });
 
-  it('uses strict TLS, bounded SMTP timeouts, and recreates the transport after config rotation', async () => {
-    const transportOptions: Array<Record<string, unknown>> = [];
-    const sent: Array<Record<string, unknown>> = [];
-    const factory = ((options: Record<string, unknown>) => {
-      transportOptions.push(options);
-      return { sendMail: async (message: Record<string, unknown>) => { sent.push(message); } };
-    }) as unknown as typeof import('nodemailer').createTransport;
-    const smtp = new SmtpService(factory);
-    const email: OutboundEmail = { to: 'team@example.test', subject: 'Test', text: 'Mocked only' };
+  it('maps the Brevo sender, recipient, text content and stable idempotency key', async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const clientFactory = (apiKey: string) => {
+      assert.equal(apiKey, 'test-api-key');
+      return { transactionalEmails: { async sendTransacEmail(request: Record<string, unknown>, options: Record<string, unknown>) {
+        requests.push({ ...request, options });
+        return { messageId: 'mock-message-id' };
+      } } };
+    };
+    const brevo = new BrevoService(clientFactory);
+    const email: OutboundEmail = {
+      to: 'team@example.test', subject: 'Test', text: 'Mocked only',
+      idempotencyKey: '00000000-0000-4000-8000-000000000abc',
+    };
 
-    await smtp.send(email);
-    assert.equal(transportOptions.length, 1);
-    assert.equal(transportOptions[0]?.secure, false);
-    assert.equal(transportOptions[0]?.requireTLS, true);
-    assert.deepEqual(transportOptions[0]?.tls, { rejectUnauthorized: true });
-    assert.equal(transportOptions[0]?.connectionTimeout, 120_000);
-    assert.equal(transportOptions[0]?.greetingTimeout, 30_000);
-    assert.equal(transportOptions[0]?.socketTimeout, 240_000);
-    assert.equal(sent[0]?.messageId, undefined);
-
-    process.env.SMTP_PASSWORD = 'rotated-test-password';
-    await smtp.send(email);
-    assert.equal(transportOptions.length, 2);
-    assert.equal(sent.length, 2);
+    await brevo.send(email);
+    assert.deepEqual(requests[0], {
+      sender: { email: 'notifications@example.test', name: 'TKS Tests' },
+      to: [{ email: 'team@example.test' }],
+      subject: 'Test',
+      textContent: 'Mocked only',
+      headers: { idempotencyKey: email.idempotencyKey },
+      options: { maxRetries: 0 },
+    });
   });
 
-  it('does not create a transport when SMTP configuration is incomplete or invalid', async () => {
-    const oldHost = process.env.SMTP_HOST;
-    delete process.env.SMTP_HOST;
+  it('fails closed when Brevo configuration is incomplete', async () => {
+    const oldKey = process.env.BREVO_API_KEY;
+    delete process.env.BREVO_API_KEY;
     try {
-      const smtp = new SmtpService();
+      const brevo = new BrevoService(() => { throw new Error('client must not be created'); });
       await assert.rejects(
-        smtp.send({ to: 'team@example.test', subject: 'Test', text: 'No transport' }),
-        (error: unknown) => error instanceof SmtpDeliveryError && error.category === 'SMTP_UNKNOWN_FAILED',
+        brevo.send({ to: 'team@example.test', subject: 'Test', text: 'No provider', idempotencyKey: '00000000-0000-4000-8000-000000000001' }),
+        (error: unknown) => error instanceof BrevoDeliveryError && error.category === 'BREVO_CONFIGURATION_FAILED',
       );
     } finally {
-      if (oldHost === undefined) delete process.env.SMTP_HOST;
-      else process.env.SMTP_HOST = oldHost;
+      if (oldKey === undefined) delete process.env.BREVO_API_KEY;
+      else process.env.BREVO_API_KEY = oldKey;
     }
-
-    process.env.SMTP_PORT = 'invalid';
-    await assert.rejects(
-      new SmtpService().send({ to: 'team@example.test', subject: 'Test', text: 'No transport' }),
-      (error: unknown) => error instanceof SmtpDeliveryError && error.category === 'SMTP_UNKNOWN_FAILED',
-    );
-    process.env.SMTP_PORT = '587';
   });
 
-  it('maps only known SMTP transport codes to fixed diagnostic categories', () => {
-    assert.equal(categorizeSmtpError({ code: 'EAUTH', message: 'secret password rejected' }), 'SMTP_AUTH_FAILED');
-    assert.equal(categorizeSmtpError({ code: 'ETLS', message: 'private TLS response' }), 'SMTP_TLS_FAILED');
-    assert.equal(categorizeSmtpError({ code: 'ECONNECTION', message: 'private host details' }), 'SMTP_CONNECTION_FAILED');
-    assert.equal(categorizeSmtpError({ responseCode: 550, response: 'private recipient response' }), 'SMTP_PROVIDER_REJECTED');
-    assert.equal(categorizeSmtpError(new Error('sensitive raw error')), 'SMTP_UNKNOWN_FAILED');
+  it('trims Brevo configuration and rejects blank keys, malformed sender addresses, and empty sender names', async () => {
+    const keys = ['BREVO_API_KEY', 'BREVO_SENDER_EMAIL', 'BREVO_SENDER_NAME'] as const;
+    const saved = keys.map((key) => process.env[key]);
+    try {
+      process.env.BREVO_API_KEY = ' test-api-key ';
+      process.env.BREVO_SENDER_EMAIL = ' notifications@example.test ';
+      process.env.BREVO_SENDER_NAME = ' TKS Tests ';
+      assert.equal(brevoIsConfigured(), true);
+      const requests: Array<Record<string, unknown>> = [];
+      const brevo = new BrevoService((apiKey) => {
+        assert.equal(apiKey, 'test-api-key');
+        return { transactionalEmails: { async sendTransacEmail(request: Record<string, unknown>) {
+          requests.push(request);
+        } } };
+      });
+      await brevo.send({
+        to: 'team@example.test', subject: 'Test', text: 'Mocked only',
+        idempotencyKey: '00000000-0000-4000-8000-000000000abc',
+      });
+      assert.deepEqual(requests[0]?.sender, { email: 'notifications@example.test', name: 'TKS Tests' });
+
+      process.env.BREVO_API_KEY = '   ';
+      assert.equal(brevoIsConfigured(), false);
+      process.env.BREVO_API_KEY = 'test-api-key';
+      process.env.BREVO_SENDER_EMAIL = 'not-an-email';
+      assert.equal(brevoIsConfigured(), false);
+      process.env.BREVO_SENDER_EMAIL = 'notifications@example.test';
+      process.env.BREVO_SENDER_NAME = '   ';
+      assert.equal(brevoIsConfigured(), false);
+    } finally {
+      keys.forEach((key, index) => {
+        const value = saved[index];
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      });
+    }
   });
 
-  it('wraps SMTP errors without retaining raw exception messages', async () => {
-    const factory = (() => ({
-      sendMail: async () => { throw Object.assign(new Error('SECRET_SMTP_RESPONSE'), { code: 'EAUTH' }); },
-    })) as unknown as typeof import('nodemailer').createTransport;
-    const smtp = new SmtpService(factory);
-    await assert.rejects(smtp.send({ to: 'team@example.test', subject: 'Test', text: 'Mocked only' }), (error: unknown) => {
-      assert.ok(error instanceof SmtpDeliveryError);
-      assert.equal(error.category, 'SMTP_AUTH_FAILED');
-      assert.equal(error.message, 'SMTP delivery failed');
-      assert.equal(error.message.includes('SECRET_SMTP_RESPONSE'), false);
+  it('classifies authentication, throttling, provider, connection, and unknown failures safely', () => {
+    assert.equal(categorizeBrevoError({ statusCode: 401, message: 'PRIVATE_API_KEY' }), 'BREVO_AUTH_FAILED');
+    assert.equal(categorizeBrevoError({ statusCode: 403, message: 'PRIVATE_IP_OR_PERMISSION_DETAILS' }), 'BREVO_AUTHORIZATION_FAILED');
+    assert.equal(categorizeBrevoError({ statusCode: 429, message: 'PRIVATE_RESPONSE' }), 'BREVO_RATE_LIMITED');
+    assert.equal(categorizeBrevoError({ statusCode: 550 }), 'BREVO_PROVIDER_REJECTED');
+    assert.equal(categorizeBrevoError({ statusCode: 503 }), 'BREVO_PROVIDER_FAILED');
+    assert.equal(categorizeBrevoError({ cause: { code: 'ECONNRESET' } }), 'BREVO_CONNECTION_FAILED');
+    assert.equal(categorizeBrevoError(new Error('PRIVATE_PROVIDER_RESPONSE')), 'BREVO_UNKNOWN_FAILED');
+  });
+
+  it('wraps Brevo failures without retaining raw provider responses or credentials', async () => {
+    const brevo = new BrevoService(() => ({ transactionalEmails: {
+      async sendTransacEmail() { throw Object.assign(new Error('SECRET_PROVIDER_BODY test-api-key'), { statusCode: 401 }); },
+    } }));
+    await assert.rejects(brevo.send({
+      to: 'team@example.test', subject: 'Test', text: 'PRIVATE_OTP',
+      idempotencyKey: '00000000-0000-4000-8000-000000000001',
+    }), (error: unknown) => {
+      assert.ok(error instanceof BrevoDeliveryError);
+      assert.equal(error.category, 'BREVO_AUTH_FAILED');
+      assert.equal(error.message, 'Brevo delivery failed');
+      assert.equal(error.message.includes('SECRET_PROVIDER_BODY'), false);
+      assert.equal(error.message.includes('test-api-key'), false);
       return true;
     });
   });
@@ -146,6 +178,7 @@ interface FakeOutboxRow {
   lockedAt: Date | null;
   sentAt: Date | null;
   lastErrorCode: string | null;
+  createdAt: Date;
 }
 
 function createOutboxHarness(options: {
@@ -154,6 +187,8 @@ function createOutboxHarness(options: {
   failSentUpdate?: boolean;
   failRetryUpdate?: boolean;
   encryptedData?: string;
+  createdAt?: Date;
+  lastErrorCode?: string | null;
 } = {}) {
   const now = new Date('2026-11-29T12:00:00.000Z');
   const row: FakeOutboxRow = {
@@ -165,7 +200,8 @@ function createOutboxHarness(options: {
     availableAt: new Date(now.getTime() - 1_000),
     lockedAt: null,
     sentAt: null,
-    lastErrorCode: null,
+    lastErrorCode: options.lastErrorCode ?? null,
+    createdAt: options.createdAt ?? new Date(now.getTime() - 1_000),
   };
   const updates: Array<Record<string, unknown>> = [];
   let sends = 0;
@@ -179,7 +215,14 @@ function createOutboxHarness(options: {
         const data = args.data as Record<string, unknown>;
         const where = args.where as Record<string, any>;
         if (where.OR) {
-          const eligible = row.status === 'PENDING' && row.availableAt <= now;
+          const eligible = where.OR.some((condition: Record<string, any>) => (
+            condition.status === 'PENDING'
+              ? row.status === 'PENDING' && row.availableAt <= condition.availableAt.lte
+              : condition.status === 'PROCESSING'
+                && row.status === 'PROCESSING'
+                && row.lockedAt !== null
+                && row.lockedAt <= condition.lockedAt.lte
+          ));
           if (!eligible) return { count: 0 };
         } else if (
           where.id !== row.id
@@ -197,20 +240,20 @@ function createOutboxHarness(options: {
       },
     },
   } as unknown as PrismaClient;
-  const smtp = {
+  const emailDelivery = {
     async send(email: OutboundEmail) {
       sends += 1;
-      if (email.messageId !== `<${row.id}@tks-enterprises.invalid>`) throw new Error('message id was not stable');
-      if (options.failSend) throw new Error('mock SMTP failure');
+      if (email.idempotencyKey !== row.id) throw new Error('provider idempotency key was not stable');
+      if (options.failSend) throw new BrevoDeliveryError('BREVO_UNKNOWN_FAILED');
     },
-  } as unknown as SmtpService;
-  return { row, updates, get sends() { return sends; }, client, smtp, now };
+  } as unknown as BrevoService;
+  return { row, updates, get sends() { return sends; }, client, emailDelivery, now };
 }
 
 describe('email outbox worker', () => {
-  it('claims and delivers one row, then marks it sent with a stable message id', async () => {
+  it('claims and delivers one row, then marks it sent with the row UUID as provider idempotency key', async () => {
     const harness = createOutboxHarness();
-    const worker = new EmailOutboxWorker(() => harness.client, harness.smtp);
+    const worker = new EmailOutboxWorker(() => harness.client, harness.emailDelivery);
     await worker.processBatch(harness.now);
     assert.equal(harness.sends, 1);
     assert.equal(harness.row.status, 'SENT');
@@ -220,34 +263,95 @@ describe('email outbox worker', () => {
 
   it('uses the conditional claim to prevent two workers from delivering the same pending row', async () => {
     const harness = createOutboxHarness();
-    const worker1 = new EmailOutboxWorker(() => harness.client, harness.smtp);
-    const worker2 = new EmailOutboxWorker(() => harness.client, harness.smtp);
+    const worker1 = new EmailOutboxWorker(() => harness.client, harness.emailDelivery);
+    const worker2 = new EmailOutboxWorker(() => harness.client, harness.emailDelivery);
     await Promise.all([worker1.processBatch(harness.now), worker2.processBatch(harness.now)]);
     assert.equal(harness.sends, 1);
     assert.equal(harness.row.status, 'SENT');
   });
 
-  it('retries SMTP failures with backoff and marks the eighth failed attempt terminal', async () => {
+  it('never claims FAILED outbox records automatically', async () => {
+    const harness = createOutboxHarness({ failSend: true });
+    harness.row.status = 'FAILED';
+    const worker = new EmailOutboxWorker(() => harness.client, harness.emailDelivery);
+    await worker.processBatch(harness.now);
+    assert.equal(harness.sends, 0);
+    assert.equal(harness.row.status, 'FAILED');
+  });
+
+  it('retries Brevo failures with backoff and marks the eighth failed attempt terminal', async () => {
     const originalError = console.error;
     const logs: string[] = [];
     console.error = (...args: unknown[]) => logs.push(args.map(String).join(' '));
     try {
       const retry = createOutboxHarness({ failSend: true, attempts: 0 });
-      await new EmailOutboxWorker(() => retry.client, retry.smtp).processBatch(retry.now);
+      await new EmailOutboxWorker(() => retry.client, retry.emailDelivery).processBatch(retry.now);
       assert.equal(retry.row.status, 'PENDING');
       assert.equal(retry.row.attempts, 1);
-      assert.equal(retry.row.lastErrorCode, 'DELIVERY_FAILED');
+      assert.equal(retry.row.lastErrorCode, 'BREVO_UNKNOWN_FAILED');
       assert.equal(retry.row.availableAt.getTime(), retry.now.getTime() + 30_000);
-      assert.ok(logs.some((line) => line.includes('SMTP_UNKNOWN_FAILED')));
-      assert.equal(logs.some((line) => line.includes('mock SMTP failure')), false);
+      assert.ok(logs.some((line) => line.includes('BREVO_UNKNOWN_FAILED')));
+      assert.equal(logs.some((line) => line.includes('Brevo delivery failed')), false);
 
       const terminal = createOutboxHarness({ failSend: true, attempts: 7 });
-      await new EmailOutboxWorker(() => terminal.client, terminal.smtp).processBatch(terminal.now);
+      await new EmailOutboxWorker(() => terminal.client, terminal.emailDelivery).processBatch(terminal.now);
       assert.equal(terminal.row.status, 'FAILED');
       assert.equal(terminal.row.attempts, 8);
     } finally {
       console.error = originalError;
     }
+  });
+
+  it('reuses the same outbox UUID as the provider idempotency key on a retry', async () => {
+    const harness = createOutboxHarness({ failSend: true });
+    const worker = new EmailOutboxWorker(() => harness.client, harness.emailDelivery);
+    await worker.processBatch(harness.now);
+    assert.equal(harness.row.attempts, 1);
+    harness.now.setTime(harness.now.getTime() + 30_000);
+    await worker.processBatch(harness.now);
+    assert.equal(harness.sends, 2);
+    assert.equal(harness.row.status, 'PENDING');
+    assert.equal(harness.row.attempts, 2);
+  });
+
+  it('does not retry an ambiguous delivery after the conservative 15-minute idempotency window', async () => {
+    const harness = createOutboxHarness({
+      attempts: 1,
+      createdAt: new Date('2026-11-29T11:44:00.000Z'),
+      lastErrorCode: 'BREVO_UNKNOWN_FAILED',
+    });
+    const logs: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => logs.push(args.map(String).join(' '));
+    try {
+      await new EmailOutboxWorker(() => harness.client, harness.emailDelivery).processBatch(harness.now);
+      assert.equal(harness.sends, 0);
+      assert.equal(harness.row.status, 'FAILED');
+      assert.equal(harness.row.attempts, 1);
+      assert.equal(harness.row.lastErrorCode, 'DELIVERY_OUTCOME_UNKNOWN');
+      assert.ok(logs.some((line) => line.includes('BREVO_DELIVERY_OUTCOME_UNKNOWN')));
+    } finally {
+      console.error = originalError;
+    }
+  });
+
+  it('does not schedule another ambiguous retry when an attempt fails after the TTL', async () => {
+    const harness = createOutboxHarness({ createdAt: new Date('2026-11-29T11:44:00.000Z'), failSend: true });
+    await new EmailOutboxWorker(() => harness.client, harness.emailDelivery).processBatch(harness.now);
+    assert.equal(harness.sends, 1);
+    assert.equal(harness.row.status, 'FAILED');
+    assert.equal(harness.row.attempts, 0);
+    assert.equal(harness.row.lastErrorCode, 'DELIVERY_OUTCOME_UNKNOWN');
+  });
+
+  it('does not reclaim a stale processing row and resend after the idempotency TTL', async () => {
+    const harness = createOutboxHarness();
+    harness.row.status = 'PROCESSING';
+    harness.row.lockedAt = new Date(harness.now.getTime() - 16 * 60_000);
+    await new EmailOutboxWorker(() => harness.client, harness.emailDelivery).processBatch(harness.now);
+    assert.equal(harness.sends, 0);
+    assert.equal(harness.row.status, 'FAILED');
+    assert.equal(harness.row.lastErrorCode, 'DELIVERY_OUTCOME_UNKNOWN');
   });
 
   it('leaves a sent message processing if status persistence fails instead of immediately resending', async () => {
@@ -256,7 +360,7 @@ describe('email outbox worker', () => {
     console.error = (...args: unknown[]) => logs.push(args.map(String).join(' '));
     try {
       const harness = createOutboxHarness({ failSentUpdate: true });
-      await new EmailOutboxWorker(() => harness.client, harness.smtp).processBatch(harness.now);
+      await new EmailOutboxWorker(() => harness.client, harness.emailDelivery).processBatch(harness.now);
       assert.equal(harness.sends, 1);
       assert.equal(harness.row.status, 'PROCESSING');
       assert.equal(harness.row.attempts, 0);
@@ -273,7 +377,7 @@ describe('email outbox worker', () => {
     console.error = (...args: unknown[]) => logs.push(args.map(String).join(' '));
     try {
       const decryption = createOutboxHarness({ encryptedData: 'PRIVATE_CIPHERTEXT_MUST_NOT_BE_LOGGED' });
-      await new EmailOutboxWorker(() => decryption.client, decryption.smtp).processBatch(decryption.now);
+      await new EmailOutboxWorker(() => decryption.client, decryption.emailDelivery).processBatch(decryption.now);
       assert.ok(logs.some((line) => line.includes('OUTBOX_DECRYPTION_FAILED')));
       assert.equal(logs.some((line) => line.includes('PRIVATE_CIPHERTEXT_MUST_NOT_BE_LOGGED')), false);
       assert.equal(decryption.row.status, 'PENDING');
@@ -283,7 +387,7 @@ describe('email outbox worker', () => {
       const validation = createOutboxHarness({
         encryptedData: encryptOutboxMessage({ to: 'private-recipient@example.test', subject: 'PRIVATE_SUBJECT', text: 'PRIVATE_BODY' }),
       });
-      await new EmailOutboxWorker(() => validation.client, validation.smtp).processBatch(validation.now);
+      await new EmailOutboxWorker(() => validation.client, validation.emailDelivery).processBatch(validation.now);
       assert.ok(logs.some((line) => line.includes('OUTBOX_VALIDATION_FAILED')));
       assert.equal(logs.join('\n').includes('private-recipient@example.test'), false);
       assert.equal(logs.join('\n').includes('PRIVATE_SUBJECT'), false);
@@ -301,7 +405,7 @@ describe('email outbox worker', () => {
     const logs: string[] = [];
     console.error = (...args: unknown[]) => logs.push(args.map(String).join(' '));
     try {
-      await assert.rejects(new EmailOutboxWorker(() => harness.client, harness.smtp).processBatch(harness.now));
+      await assert.rejects(new EmailOutboxWorker(() => harness.client, harness.emailDelivery).processBatch(harness.now));
       assert.ok(logs.some((line) => line.includes('OUTBOX_STATUS_UPDATE_FAILED')));
       assert.equal(logs.join('\n').includes('SECRET_RETRY_PERSISTENCE_FAILURE'), false);
       assert.equal(harness.row.status, 'PROCESSING');
@@ -311,9 +415,10 @@ describe('email outbox worker', () => {
     }
   });
 
-  it('does not query the outbox when SMTP is not configured', async () => {
-    const oldValues = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM'].map((key) => process.env[key]);
-    for (const key of ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM']) delete process.env[key];
+  it('does not query the outbox when Brevo is not configured', async () => {
+    const keys = ['BREVO_API_KEY', 'BREVO_SENDER_EMAIL', 'BREVO_SENDER_NAME'] as const;
+    const oldValues = keys.map((key) => process.env[key]);
+    for (const key of keys) delete process.env[key];
     let clientCalls = 0;
     try {
       await new EmailOutboxWorker(() => {
@@ -322,11 +427,36 @@ describe('email outbox worker', () => {
       }).processBatch();
       assert.equal(clientCalls, 0);
     } finally {
-      ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM'].forEach((key, index) => {
+      keys.forEach((key, index) => {
         const value = oldValues[index];
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       });
     }
+  });
+
+  it('waits for an in-flight delivery to finish during graceful worker shutdown', async () => {
+    const harness = createOutboxHarness();
+    let releaseDelivery!: () => void;
+    let notifySendStarted!: () => void;
+    const sendStarted = new Promise<void>((resolve) => { notifySendStarted = resolve; });
+    const deliveryGate = new Promise<void>((resolve) => { releaseDelivery = resolve; });
+    const blockedDelivery = {
+      async send() {
+        notifySendStarted();
+        await deliveryGate;
+      },
+    } as unknown as BrevoService;
+    const stop = startEmailOutboxWorker(() => harness.client, blockedDelivery, 60_000);
+
+    await sendStarted;
+    let stopped = false;
+    const stopping = stop().then(() => { stopped = true; });
+    await Promise.resolve();
+    assert.equal(stopped, false);
+    releaseDelivery();
+    await stopping;
+    assert.equal(stopped, true);
+    assert.equal(harness.row.status, 'SENT');
   });
 });
