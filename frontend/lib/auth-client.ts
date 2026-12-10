@@ -12,6 +12,10 @@ export interface CustomerProfile {
   displayName: string;
   emailVerifiedAt: string | null;
   createdAt: string;
+  lastLoginAt: string | null;
+  phone: string | null;
+  companyName: string | null;
+  deletionRequest: { status: 'PENDING' | 'REVIEWED' | 'CANCELLED'; requestedAt: string } | null;
 }
 
 interface AuthSuccessResponse {
@@ -207,7 +211,11 @@ function isCustomerProfile(value: unknown): value is CustomerProfile {
     && typeof value.email === 'string'
     && typeof value.displayName === 'string'
     && (value.emailVerifiedAt === null || typeof value.emailVerifiedAt === 'string')
-    && typeof value.createdAt === 'string';
+    && typeof value.createdAt === 'string'
+    && (value.lastLoginAt === null || typeof value.lastLoginAt === 'string')
+    && (value.phone === null || typeof value.phone === 'string')
+    && (value.companyName === null || typeof value.companyName === 'string')
+    && (value.deletionRequest === null || (isRecord(value.deletionRequest) && ['PENDING', 'REVIEWED', 'CANCELLED'].includes(String(value.deletionRequest.status)) && typeof value.deletionRequest.requestedAt === 'string'));
 }
 
 function requireCustomerProfileSuccess(response: Response, result: AuthResponse): CustomerProfile {
@@ -239,6 +247,42 @@ export async function updateCustomerProfile(displayName: string): Promise<Custom
     body: JSON.stringify({ displayName }),
   });
   return requireCustomerProfileSuccess(response, result);
+}
+
+export async function saveCustomerProfile(input: { displayName: string; phone: string | null; companyName: string | null }): Promise<CustomerProfile> {
+  if (!csrfToken) await loadCurrentUser();
+  const { response, result } = await requestAuth('/customer/profile', {
+    method: 'PATCH', credentials: 'include', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken ?? '' },
+    body: JSON.stringify(input),
+  });
+  return requireCustomerProfileSuccess(response, result);
+}
+
+export async function changeCustomerPassword(currentPassword: string, newPassword: string): Promise<void> {
+  if (!csrfToken) await loadCurrentUser();
+  const { response, result } = await requestAuth('/customer/password', {
+    method: 'POST', credentials: 'include', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken ?? '' },
+    body: JSON.stringify({ currentPassword, newPassword }),
+  });
+  if (!response.ok || !result.success || result.data.passwordChanged !== true) {
+    throw new AuthClientError(result.success ? 'Unable to change your password.' : result.error.message, response.status);
+  }
+  csrfToken = null;
+  csrfTokenVersion++;
+}
+
+export async function submitAccountDeletionRequest(currentPassword: string): Promise<void> {
+  if (!csrfToken) await loadCurrentUser();
+  const { response, result } = await requestAuth('/customer/deletion-request', {
+    method: 'POST', credentials: 'include', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken ?? '' },
+    body: JSON.stringify({ currentPassword, confirmation: 'DELETE' }),
+  });
+  if (!response.ok || !result.success || !isRecord(result.data.request)) {
+    throw new AuthClientError(result.success ? 'Unable to submit your request.' : result.error.message, response.status);
+  }
 }
 
 async function publicPost<T extends Record<string, unknown>>(

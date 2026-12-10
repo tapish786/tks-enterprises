@@ -35,6 +35,7 @@ describe('read-only EmailOutbox status report', () => {
             createdAt: new Date('2026-11-29T10:00:00.000Z'),
             sentAt: null,
             availableAt: new Date('2026-11-29T12:30:00.000Z'),
+            lastErrorCode: 'BREVO_AUTH_FAILED',
             recipient: 'PRIVATE_RECIPIENT@example.test',
             encryptedData: 'PRIVATE_ENCRYPTED_PAYLOAD',
           }];
@@ -53,11 +54,12 @@ describe('read-only EmailOutbox status report', () => {
       createdAt: new Date('2026-11-29T10:00:00.000Z'),
       sentAt: null,
       nextAttemptAt: new Date('2026-11-29T12:30:00.000Z'),
+      lastErrorCode: 'BREVO_AUTH_FAILED',
     }]);
 
     const findMany = findManyArguments as { take: number; select: Record<string, boolean> };
     assert.equal(findMany.take, 10);
-    assert.deepEqual(Object.keys(findMany.select).sort(), ['attempts', 'availableAt', 'createdAt', 'sentAt', 'status']);
+    assert.deepEqual(Object.keys(findMany.select).sort(), ['attempts', 'availableAt', 'createdAt', 'lastErrorCode', 'sentAt', 'status']);
     assert.deepEqual(groupByArguments, { by: ['status'], _count: { _all: true } });
 
     const retryFilter = countArguments[2] as { where: { OR: Array<Record<string, any>> } };
@@ -68,8 +70,9 @@ describe('read-only EmailOutbox status report', () => {
 
     const output = formatOutboxStatusSummary(summary);
     assert.match(output, /Total records: 4/);
-    assert.match(output, /Retry-eligible now \(queue conditions; SMTP not checked\): 2/);
+    assert.match(output, /Retry-eligible now \(queue conditions; provider configuration not checked\): 2/);
     assert.match(output, /NEXT_ATTEMPT_AT/);
+    assert.match(output, /BREVO_AUTH_FAILED/);
     assert.equal(output.includes('PRIVATE_RECIPIENT'), false);
     assert.equal(output.includes('PRIVATE_ENCRYPTED_PAYLOAD'), false);
   });

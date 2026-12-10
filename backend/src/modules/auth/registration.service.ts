@@ -1,5 +1,6 @@
 import argon2 from 'argon2';
 import { randomUUID } from 'node:crypto';
+import { logSafeDiagnostic } from '../../diagnostics.js';
 import { encryptOutboxMessage } from '../email/email.crypto.js';
 import {
   createVerificationCode,
@@ -83,7 +84,10 @@ export class RegistrationService {
 
   async resend(email: string, now = new Date()) {
     const challengeId = await this.repository.findPendingChallengeId(email);
-    if (!challengeId) return { message: GENERIC_REGISTRATION_MESSAGE };
+    if (!challengeId) {
+      logSafeDiagnostic('No pending verification challenge for resend', 'AUTH_RESEND_NO_PENDING_CHALLENGE');
+      return { message: GENERIC_REGISTRATION_MESSAGE };
+    }
     const code = createVerificationCode();
     const encryptedEmail = encryptOutboxMessage({
       to: email,

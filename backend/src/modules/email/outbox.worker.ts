@@ -2,7 +2,7 @@ import type { PrismaClient } from '../../generated/prisma/client.js';
 import { logSafeDiagnostic } from '../../diagnostics.js';
 import { decryptOutboxMessage } from './email.crypto.js';
 import { OUTBOX_STALE_LOCK_MS } from './outbox.constants.js';
-import { SmtpDeliveryError, SmtpService, smtpIsConfigured, type OutboundEmail } from './smtp.service.js';
+import { BREVO_IDEMPOTENCY_TTL_MS, BrevoDeliveryError, BrevoService, brevoIsConfigured, type OutboundEmail } from './brevo.service.js';
 
 const MAX_ATTEMPTS = 8;
 const POLL_CONNECTION_CODES = new Set([
@@ -10,6 +10,10 @@ const POLL_CONNECTION_CODES = new Set([
   'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN',
 ]);
 const POLL_SCHEMA_CODES = new Set(['P2021', 'P2022']);
+
+interface EmailDelivery {
+  send(email: OutboundEmail): Promise<void>;
+}
 
 export function categorizeOutboxPollError(error: unknown):
   | 'OUTBOX_POLL_CONNECTION_FAILED'
@@ -29,18 +33,35 @@ interface OutboxRecord {
   recipient: string;
   attempts: number;
   lockedAt: Date;
+  claimedFromProcessing: boolean;
+  previousLockedAt: Date | null;
+  createdAt: Date;
+  lastErrorCode: string | null;
 }
+
+const AMBIGUOUS_DELIVERY_CATEGORIES = new Set([
+  'BREVO_CONNECTION_FAILED', 'BREVO_PROVIDER_FAILED', 'BREVO_UNKNOWN_FAILED',
+]);
 
 export class EmailOutboxWorker {
   private running = false;
+  private configurationWarningLogged = false;
 
   constructor(
     private readonly getClient: () => PrismaClient,
-    private readonly smtp = new SmtpService(),
+    private readonly emailDelivery: EmailDelivery = new BrevoService(),
   ) {}
 
   async processBatch(now?: Date, limit = 10): Promise<void> {
-    if (this.running || !smtpIsConfigured()) return;
+    if (this.running) return;
+    if (!brevoIsConfigured()) {
+      if (!this.configurationWarningLogged) {
+        logSafeDiagnostic('Email outbox worker is not configured', 'BREVO_CONFIGURATION_FAILED');
+        this.configurationWarningLogged = true;
+      }
+      return;
+    }
+    this.configurationWarningLogged = false;
     this.running = true;
     try {
       for (let index = 0; index < limit; index += 1) {
@@ -66,7 +87,10 @@ export class EmailOutboxWorker {
         ],
       },
       orderBy: { createdAt: 'asc' },
-      select: { id: true, encryptedData: true, recipient: true, attempts: true, status: true, availableAt: true, lockedAt: true },
+      select: {
+        id: true, encryptedData: true, recipient: true, attempts: true, status: true,
+        availableAt: true, lockedAt: true, createdAt: true, lastErrorCode: true,
+      },
     });
     if (!candidate) return null;
     const claimed = await prisma.emailOutbox.updateMany({
@@ -79,10 +103,32 @@ export class EmailOutboxWorker {
       },
       data: { status: 'PROCESSING', lockedAt: now },
     });
-    return claimed.count === 1 ? { ...candidate, lockedAt: now } : null;
+    if (claimed.count !== 1) return null;
+    logSafeDiagnostic('Email outbox record claimed', 'OUTBOX_RECORD_CLAIMED', { correlationId: candidate.id });
+    return {
+      ...candidate,
+      lockedAt: now,
+      claimedFromProcessing: candidate.status === 'PROCESSING',
+      previousLockedAt: candidate.lockedAt,
+    };
   }
 
   private async deliver(record: OutboxRecord, now?: Date): Promise<void> {
+    const currentTime = now ?? new Date();
+    const ambiguousPreviousAttempt = record.claimedFromProcessing
+      || (record.lastErrorCode !== null && AMBIGUOUS_DELIVERY_CATEGORIES.has(record.lastErrorCode));
+    const lastPossibleAttemptAt = record.claimedFromProcessing
+      ? record.previousLockedAt
+      : record.createdAt;
+    if (
+      ambiguousPreviousAttempt
+      && lastPossibleAttemptAt !== null
+      && currentTime.getTime() - lastPossibleAttemptAt.getTime() >= BREVO_IDEMPOTENCY_TTL_MS
+    ) {
+      await this.markOutcomeUnknown(record);
+      return;
+    }
+
     let email: OutboundEmail;
     try {
       email = decryptOutboxMessage<OutboundEmail>(record.encryptedData);
@@ -103,20 +149,25 @@ export class EmailOutboxWorker {
     }
 
     try {
-      await this.smtp.send({ ...email, messageId: `<${record.id}@tks-enterprises.invalid>` });
+      await this.emailDelivery.send({ ...email, idempotencyKey: record.id });
     } catch (error) {
-      const category = error instanceof SmtpDeliveryError ? error.category : 'SMTP_UNKNOWN_FAILED';
+      const category = error instanceof BrevoDeliveryError ? error.category : 'BREVO_UNKNOWN_FAILED';
       await this.scheduleRetry(record, now, category);
       return;
     }
 
     try {
-      await this.getClient().emailOutbox.updateMany({
+      const updated = await this.getClient().emailOutbox.updateMany({
         where: { id: record.id, status: 'PROCESSING', lockedAt: record.lockedAt },
         data: { status: 'SENT', sentAt: new Date(), lockedAt: null, lastErrorCode: null },
       });
+      if (updated.count !== 1) {
+        logSafeDiagnostic('Email outbox accepted status update did not match its lease', 'OUTBOX_STATUS_UPDATE_FAILED', { correlationId: record.id });
+        return;
+      }
+      logSafeDiagnostic('Brevo accepted email; outbox marked sent', 'OUTBOX_PROVIDER_ACCEPTED', { correlationId: record.id });
     } catch {
-      // Keep the row PROCESSING until its lease expires; SMTP may already have accepted it.
+      // Keep the row PROCESSING until its lease expires; Brevo may already have accepted it.
       logSafeDiagnostic('Email outbox status update failed', 'OUTBOX_STATUS_UPDATE_FAILED', { correlationId: record.id });
     }
   }
@@ -124,11 +175,19 @@ export class EmailOutboxWorker {
   private async scheduleRetry(
     record: OutboxRecord,
     now: Date | undefined,
-    category: 'OUTBOX_DECRYPTION_FAILED' | 'OUTBOX_VALIDATION_FAILED' | 'SMTP_AUTH_FAILED' | 'SMTP_CONNECTION_FAILED' | 'SMTP_TLS_FAILED' | 'SMTP_PROVIDER_REJECTED' | 'SMTP_UNKNOWN_FAILED',
+    category: 'OUTBOX_DECRYPTION_FAILED' | 'OUTBOX_VALIDATION_FAILED' | 'BREVO_AUTH_FAILED' | 'BREVO_AUTHORIZATION_FAILED' | 'BREVO_CONFIGURATION_FAILED' | 'BREVO_CONNECTION_FAILED' | 'BREVO_RATE_LIMITED' | 'BREVO_PROVIDER_FAILED' | 'BREVO_PROVIDER_REJECTED' | 'BREVO_UNKNOWN_FAILED',
   ): Promise<void> {
+    const retryBase = now ?? new Date();
+    if (
+      AMBIGUOUS_DELIVERY_CATEGORIES.has(category)
+      && retryBase.getTime() - record.createdAt.getTime() >= BREVO_IDEMPOTENCY_TTL_MS
+    ) {
+      await this.markOutcomeUnknown(record);
+      return;
+    }
+
     const attempts = record.attempts + 1;
     const delay = Math.min(60 * 60_000, 30_000 * 2 ** Math.min(attempts - 1, 7));
-    const retryBase = now ?? new Date();
     let retry: { count: number };
     try {
       retry = await this.getClient().emailOutbox.updateMany({
@@ -138,7 +197,7 @@ export class EmailOutboxWorker {
           status: attempts >= MAX_ATTEMPTS ? 'FAILED' : 'PENDING',
           availableAt: new Date(retryBase.getTime() + delay),
           lockedAt: null,
-          lastErrorCode: 'DELIVERY_FAILED',
+          lastErrorCode: category,
         },
       });
     } catch (error) {
@@ -147,17 +206,55 @@ export class EmailOutboxWorker {
     }
     if (retry.count === 1) logSafeDiagnostic('Email outbox delivery failed', category, { correlationId: record.id });
   }
+
+  private async markOutcomeUnknown(record: OutboxRecord): Promise<void> {
+    try {
+      const result = await this.getClient().emailOutbox.updateMany({
+        where: { id: record.id, status: 'PROCESSING', lockedAt: record.lockedAt },
+        data: {
+          status: 'FAILED',
+          lockedAt: null,
+          lastErrorCode: 'DELIVERY_OUTCOME_UNKNOWN',
+        },
+      });
+      if (result.count !== 1) return;
+    } catch {
+      logSafeDiagnostic('Email outbox status update failed', 'OUTBOX_STATUS_UPDATE_FAILED', { correlationId: record.id });
+      throw new Error('Unable to persist the unknown email delivery outcome.');
+    }
+    logSafeDiagnostic('Email outbox delivery outcome unknown', 'BREVO_DELIVERY_OUTCOME_UNKNOWN', { correlationId: record.id });
+  }
 }
 
-export function startEmailOutboxWorker(getClient: () => PrismaClient): () => void {
-  const worker = new EmailOutboxWorker(getClient);
+export function startEmailOutboxWorker(
+  getClient: () => PrismaClient,
+  emailDelivery: EmailDelivery = new BrevoService(),
+  intervalMs = 5_000,
+): () => Promise<void> {
+  const worker = new EmailOutboxWorker(getClient, emailDelivery);
+  let stopped = false;
+  let inFlightPoll: Promise<void> | null = null;
+  let stopPromise: Promise<void> | null = null;
   const poll = () => {
-    void worker.processBatch().catch((error: unknown) => {
-      logSafeDiagnostic('Email outbox poll failed', categorizeOutboxPollError(error));
-    });
+    if (stopped || inFlightPoll) return;
+    inFlightPoll = worker.processBatch()
+      .catch((error: unknown) => {
+        logSafeDiagnostic('Email outbox poll failed', categorizeOutboxPollError(error));
+      })
+      .finally(() => { inFlightPoll = null; });
   };
-  const timer = setInterval(poll, 5_000);
+  const timer = setInterval(poll, intervalMs);
   timer.unref();
+  logSafeDiagnostic('Email outbox worker started', 'OUTBOX_WORKER_STARTED');
   poll();
-  return () => clearInterval(timer);
+  return () => {
+    if (stopPromise) return stopPromise;
+    stopped = true;
+    clearInterval(timer);
+    stopPromise = (async () => {
+      await inFlightPoll;
+      logSafeDiagnostic('Email outbox worker stopped', 'OUTBOX_WORKER_STOPPED');
+    })();
+    return stopPromise;
+  };
 }

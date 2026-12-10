@@ -3,12 +3,14 @@ import { afterEach, test } from 'node:test';
 import {
   acceptInvitation,
   AuthClientError,
+  changeCustomerPassword,
   loadCurrentUser,
   loadCustomerProfile,
   registerCustomer,
   resendVerification,
   signIn,
   signOut,
+  submitAccountDeletionRequest,
   updateCustomerProfile,
   verifyEmail,
 } from '../lib/auth-client.ts';
@@ -246,6 +248,10 @@ test('customer profile reads are credentialed and profile updates retain CSRF in
     displayName: 'Test Person',
     emailVerifiedAt: '2026-12-01T10:00:00.000Z',
     createdAt: '2026-12-01T09:00:00.000Z',
+    lastLoginAt: '2026-12-02T09:00:00.000Z',
+    phone: null,
+    companyName: null,
+    deletionRequest: null,
   };
   const requests = [];
   globalThis.fetch = async (url, init = {}) => {
@@ -281,6 +287,35 @@ test('customer profile client rejects unauthorized responses and malformed profi
 
   globalThis.fetch = async () => jsonResponse({ success: true, data: { profile: { email: 'not-a-profile' } } });
   await assert.rejects(loadCustomerProfile(), /invalid profile response/);
+});
+
+test('password and deletion actions send CSRF protected authenticated requests', async () => {
+  const requests = [];
+  globalThis.fetch = async (url, init = {}) => {
+    requests.push({ url: String(url), init });
+    if (requests.length === 1) return jsonResponse(success);
+    if (requests.length === 2) return jsonResponse({ success: true, data: { passwordChanged: true, signedOut: true } });
+    return jsonResponse({ success: true, data: { request: { status: 'PENDING' } } }, 202);
+  };
+
+  await loadCurrentUser();
+  await changeCustomerPassword('current password', 'a new password with 12 chars');
+  assert.equal(requests[1].url, 'https://api.example.test/api/v1/customer/password');
+  assert.equal(requests[1].init.credentials, 'include');
+  assert.equal(requests[1].init.headers['X-CSRF-Token'], 'session-bound-csrf-token');
+  assert.deepEqual(JSON.parse(requests[1].init.body), { currentPassword: 'current password', newPassword: 'a new password with 12 chars' });
+
+  // A fresh session is needed after a password change invalidates all sessions.
+  globalThis.fetch = async (url, init = {}) => {
+    requests.push({ url: String(url), init });
+    if (String(url).endsWith('/auth/me')) return jsonResponse(success);
+    return jsonResponse({ success: true, data: { request: { status: 'PENDING' } } }, 202);
+  };
+  await submitAccountDeletionRequest('current password');
+  const deletion = requests.at(-1);
+  assert.equal(deletion.url, 'https://api.example.test/api/v1/customer/deletion-request');
+  assert.equal(deletion.init.headers['X-CSRF-Token'], 'session-bound-csrf-token');
+  assert.deepEqual(JSON.parse(deletion.init.body), { currentPassword: 'current password', confirmation: 'DELETE' });
 });
 
 test('malformed successful JSON is rejected instead of being trusted as an AuthUser', async () => {

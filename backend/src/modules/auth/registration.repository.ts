@@ -1,5 +1,6 @@
 import type { PrismaClient } from '../../generated/prisma/client.js';
 import { timingSafeEqual } from 'node:crypto';
+import { logSafeDiagnostic } from '../../diagnostics.js';
 import { hashVerificationCode, VERIFICATION_MAX_ATTEMPTS, VERIFICATION_RESEND_COOLDOWN_MS } from './registration.crypto.js';
 import type { RegistrationRepository } from './registration.service.js';
 
@@ -8,15 +9,16 @@ export class PrismaRegistrationRepository implements RegistrationRepository {
 
   async createPendingCustomer(input: Parameters<RegistrationRepository['createPendingCustomer']>[0]): Promise<void> {
     const prisma = this.getClient();
+    let enqueued = false;
     try {
-      await prisma.$transaction(async (transaction) => {
+      enqueued = await prisma.$transaction(async (transaction) => {
         const customerRole = await transaction.role.findUnique({ where: { code: 'CUSTOMER' }, select: { id: true } });
         if (!customerRole) throw new Error('CUSTOMER role is not provisioned.');
         const existing = await transaction.user.findFirst({
           where: { email: { equals: input.email, mode: 'insensitive' } },
           select: { id: true },
         });
-        if (existing) return;
+        if (existing) return false;
         await transaction.user.create({
           data: {
             email: input.email,
@@ -45,11 +47,22 @@ export class PrismaRegistrationRepository implements RegistrationRepository {
             createdAt: input.now,
           },
         });
+        return true;
       });
     } catch (error) {
-      if (isUniqueConstraintError(error)) return;
+      if (isUniqueConstraintError(error)) {
+        logSafeDiagnostic('Registration request was not enqueued', 'AUTH_REGISTRATION_NOT_ENQUEUED', {
+          correlationId: input.challengeId,
+        });
+        return;
+      }
       throw error;
     }
+    logSafeDiagnostic(
+      enqueued ? 'Registration verification email was enqueued' : 'Registration request was not enqueued',
+      enqueued ? 'AUTH_REGISTRATION_OUTBOX_ENQUEUED' : 'AUTH_REGISTRATION_NOT_ENQUEUED',
+      { correlationId: input.challengeId },
+    );
   }
 
   async verifyEmail(input: { email: string; code: string; now: Date }): Promise<boolean> {
@@ -111,13 +124,13 @@ export class PrismaRegistrationRepository implements RegistrationRepository {
 
   async resendVerification(input: Parameters<RegistrationRepository['resendVerification']>[0]): Promise<void> {
     const prisma = this.getClient();
-    await prisma.$transaction(async (transaction) => {
+    const result = await prisma.$transaction(async (transaction): Promise<'QUEUED' | 'NO_PENDING' | 'COOLDOWN'> => {
       const user = await transaction.user.findFirst({
         where: { email: { equals: input.email, mode: 'insensitive' }, status: 'PENDING_VERIFICATION' },
         include: { emailVerificationChallenge: true },
       });
       const challenge = user?.emailVerificationChallenge;
-      if (!user || !challenge) return;
+      if (!user || !challenge) return 'NO_PENDING';
       const eligible = await transaction.emailVerificationChallenge.updateMany({
         where: {
           id: challenge.id,
@@ -131,7 +144,7 @@ export class PrismaRegistrationRepository implements RegistrationRepository {
           consumedAt: null,
         },
       });
-      if (eligible.count !== 1) return;
+      if (eligible.count !== 1) return 'COOLDOWN';
       await transaction.emailOutbox.updateMany({
         where: { challengeId: challenge.id, status: 'PENDING' },
         data: { status: 'FAILED', lastErrorCode: 'SUPERSEDED' },
@@ -146,7 +159,19 @@ export class PrismaRegistrationRepository implements RegistrationRepository {
           createdAt: input.now,
         },
       });
+      return 'QUEUED';
     });
+    if (result === 'QUEUED') {
+      logSafeDiagnostic('Verification resend was enqueued', 'AUTH_RESEND_OUTBOX_ENQUEUED', {
+        correlationId: input.challengeId,
+      });
+    } else {
+      logSafeDiagnostic(
+        result === 'COOLDOWN' ? 'Verification resend was suppressed by cooldown' : 'No pending verification challenge for resend',
+        result === 'COOLDOWN' ? 'AUTH_RESEND_COOLDOWN_ACTIVE' : 'AUTH_RESEND_NO_PENDING_CHALLENGE',
+        { correlationId: input.challengeId },
+      );
+    }
   }
 }
 
