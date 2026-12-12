@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import type { Server } from 'node:http';
 import { after, before, describe, it } from 'node:test';
 import express from 'express';
 import { createApp } from '../src/app.js';
@@ -28,6 +29,10 @@ function startApp(contactRepository: ContactRepository) {
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   return { server, baseUrl: `http://127.0.0.1:${address.port}/api/v1` };
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve) => server.close(() => resolve()));
 }
 
 function startContactRouter(environment: string) {
@@ -118,6 +123,45 @@ describe('public contact API', () => {
       });
     } finally {
       server.close();
+    }
+  });
+
+  it('uses Render’s forwarded client IP despite malformed or spoofed X-Forwarded-For prefixes', async () => {
+    let writes = 0;
+    const { server, baseUrl } = startApp({
+      async create(input) {
+        writes += 1;
+        return { id: input.enquiryId, createdAt: input.now, duplicate: false };
+      },
+    });
+    const submit = (forwardedFor: string) => fetch(`${baseUrl}/contact`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': idempotencyKey,
+        'X-Forwarded-For': forwardedFor,
+      },
+      body: JSON.stringify(validBody),
+    });
+
+    try {
+      for (let index = 1; index <= 5; index += 1) {
+        // The rightmost address represents the client address appended by the
+        // trusted Render ingress; the caller-controlled prefix must not split
+        // one client's rate-limit bucket.
+        const spoofedPrefix = index === 1 ? 'not-an-ip' : `192.0.2.${index}`;
+        const response = await submit(`${spoofedPrefix}, 198.51.100.10`);
+        assert.equal(response.status, 201);
+      }
+
+      const spoofedRetry = await submit('203.0.113.200, 198.51.100.10');
+      assert.equal(spoofedRetry.status, 429);
+
+      const differentClient = await submit('198.51.100.20');
+      assert.equal(differentClient.status, 201);
+      assert.equal(writes, 6);
+    } finally {
+      await closeServer(server);
     }
   });
 

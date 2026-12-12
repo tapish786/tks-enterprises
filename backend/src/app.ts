@@ -147,6 +147,10 @@ export interface AppOptions {
 
 export function createApp(options: AppOptions = {}) {
   const app = express();
+  // Render's public web-service proxy is the single trusted hop to this app.
+  // Keep this numeric (not `true`) so client-supplied forwarded headers cannot
+  // override the address Render appends for the originating client.
+  app.set('trust proxy', 1);
   const repository = options.authRepository ?? new PrismaAuthRepository(getPrismaClient);
   const authService = new AuthService(repository, options.authServiceOptions);
   const invitationRepository = options.invitationRepository ?? new PrismaInvitationRepository(getPrismaClient);

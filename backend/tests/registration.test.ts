@@ -66,7 +66,11 @@ describe('customer registration workflow', () => {
     try {
       const response = await fetch(`${server.baseUrl}/api/v1/auth/register`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          // Simulate the client address forwarded by Render's trusted ingress.
+          'X-Forwarded-For': '198.51.100.42',
+        },
         body: JSON.stringify({ ...requestInput, email: ' CUSTOMER@Example.Test ' }),
       });
       assert.equal(response.status, 202);
