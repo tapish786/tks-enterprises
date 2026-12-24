@@ -1,31 +1,27 @@
+
 <div align="center">
 
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme-assets/Screenshot 2026-12-24 175001.png" />
-  <img src="docs/readme-assets/hero-gradient.gif" alt="Subtle indigo gradient animation for TKS Enterprises" width="960" height="240" />
-</picture>
+# TKS Enterprises
 
-<h1>TKS Enterprises</h1>
+<a href="https://github.com/tapish786/tks-enterprises">
+  <img src="https://readme-typing-svg.demolab.com?font=Fira+Code&weight=600&size=24&pause=1000&color=2F81F7&center=true&vCenter=true&width=700&lines=TKS+Enterprises;Building+Modern+Digital+Experiences;Full-Stack+Development;Backend+Engineering;Digital+Solutions+Designed+for+Growth" alt="TKS Enterprises animated heading" />
+</a>
 
-<p><strong>Digital Solutions. Designed for Growth.</strong></p>
+### Digital Solutions. Designed for Growth.
 
-<p>A digital agency website and customer platform built with a modern web stack.</p>
+A digital agency website and customer platform built with a modern web stack.
 
-<p>
-  <a href="https://github.com/tapish786/tks-enterprises">Repository</a> ·
-  <a href="https://github.com/tapish786/tks-enterprises/issues">Issues</a> ·
-  <a href="LICENSE">MIT License</a>
-</p>
+[Repository](https://github.com/tapish786/tks-enterprises) · [Issues](https://github.com/tapish786/tks-enterprises/issues) · [MIT License](LICENSE)
 
-<a href="https://nextjs.org/"><img src="https://img.shields.io/badge/Next.js-16-111827?style=for-the-badge&logo=nextdotjs&logoColor=white" alt="Next.js 16" /></a>
-<a href="https://react.dev/"><img src="https://img.shields.io/badge/React-19-111827?style=for-the-badge&logo=react&logoColor=61DAFB" alt="React 19" /></a>
-<a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5-111827?style=for-the-badge&logo=typescript&logoColor=3178C6" alt="TypeScript 5" /></a>
-<a href="https://tailwindcss.com/"><img src="https://img.shields.io/badge/Tailwind_CSS-4-111827?style=for-the-badge&logo=tailwindcss&logoColor=06B6D4" alt="Tailwind CSS 4" /></a>
-<a href="https://expressjs.com/"><img src="https://img.shields.io/badge/Express-5-111827?style=for-the-badge&logo=express&logoColor=white" alt="Express 5" /></a>
-<a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/PostgreSQL-database-111827?style=for-the-badge&logo=postgresql&logoColor=4169E1" alt="PostgreSQL" /></a>
-<a href="https://www.prisma.io/"><img src="https://img.shields.io/badge/Prisma-7-111827?style=for-the-badge&logo=prisma&logoColor=white" alt="Prisma 7" /></a>
+**Next.js 16 · React 19 · TypeScript 5 · Tailwind CSS 4 · Express 5 · PostgreSQL · Prisma 7**
+
+<br/>
+
+**DIGITAL EXPERIENCES, BUILT WITH INTENTION**
 
 </div>
+
+---
 
 <p align="center">━━━━━━━━━━━━━━━━━━━━━━ &nbsp; DIGITAL EXPERIENCES, BUILT WITH INTENTION &nbsp; ━━━━━━━━━━━━━━━━━━━━━━</p>
 
