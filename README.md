@@ -1,7 +1,7 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme-assets/hero-gradient-static.png" />
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme-assets/Screenshot 2026-12-24 175001.png" />
   <img src="docs/readme-assets/hero-gradient.gif" alt="Subtle indigo gradient animation for TKS Enterprises" width="960" height="240" />
 </picture>
 
